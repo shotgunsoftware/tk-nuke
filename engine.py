@@ -109,6 +109,8 @@ class NukeEngine(sgtk.platform.Engine):
         self._processed_paths = []
         self._processed_environments = []
         self._previous_generators = []
+        self._engine_destroyed = False
+        self._main_window = None
         self._quit_handled = False
 
         super().__init__(*args, **kwargs)
@@ -423,10 +425,15 @@ Please report any issues to:
             self._flow_host = NukeHost()
 
         if self.has_ui:
-            # Shut down Toolkit panels when Nuke quits, see _on_quit.
+            # Shut down Toolkit panels and dialogs when Nuke quits, see _on_quit.
             app = sgtk.platform.qt.QtGui.QApplication.instance()
             app.aboutToQuit.connect(self._on_quit)
             app.lastWindowClosed.connect(self._on_quit)
+            if not self._connect_main_window_destroyed():
+                # Nuke can create its main window after the engine has started.
+                sgtk.platform.qt.QtCore.QTimer.singleShot(
+                    0, self._connect_main_window_destroyed
+                )
 
     def post_app_init_studio(self):
         """
@@ -712,6 +719,14 @@ Please report any issues to:
                     signal.disconnect(self._on_quit)
                 except (RuntimeError, TypeError):
                     pass
+            if self._main_window is not None:
+                try:
+                    self._main_window.destroyed.disconnect(self._on_quit)
+                except (RuntimeError, TypeError):
+                    pass
+                self._main_window = None
+
+        self._engine_destroyed = True
 
         if self.hiero_enabled or self.studio_enabled:
             import hiero.core
@@ -731,6 +746,27 @@ Please report any issues to:
                     self._handle_studio_selection_change,
                 )
 
+    def _connect_main_window_destroyed(self):
+        """
+        Connect the ``destroyed`` signal of Nuke's main window to ``_on_quit``.
+
+        :returns: ``True`` if this doesn't need to be tried again, ``False`` if
+            Nuke's main window doesn't exist yet.
+        """
+        if self._engine_destroyed or self._main_window is not None:
+            return True
+
+        QtGui = sgtk.platform.qt.QtGui
+        for widget in QtGui.QApplication.topLevelWidgets():
+            if isinstance(widget, QtGui.QMainWindow):
+                self._main_window = widget
+                widget.destroyed.connect(self._on_quit)
+                self.logger.debug("Shutting down Toolkit when %s is destroyed.", widget)
+                return True
+
+        self.logger.debug("Nuke's main window doesn't exist yet.")
+        return False
+
     def _on_quit(self):
         """
         Close the Toolkit panels and dialogs open in Nuke when Nuke quits.
@@ -743,12 +779,19 @@ Please report any issues to:
         destroys a ``QThread`` that is still running, and Nuke shows its crash
         report after quitting.
 
-        Once the user has confirmed quitting, Nuke takes one of two paths, even
-        for the same choice at the save prompt: it either hides its main window,
-        so ``QApplication.lastWindowClosed`` is emitted, or emits
-        ``QApplication.aboutToQuit`` and then destroys the main window straight
-        away. Both signals are connected here, and only the first one to be
-        emitted is handled, before Nuke destroys any widget.
+        Once the user has confirmed quitting, Nuke takes one of several paths,
+        even for the same choice at the save prompt:
+
+        - It hides its main window, so ``QApplication.lastWindowClosed`` is
+          emitted.
+        - It emits ``QApplication.aboutToQuit``, then destroys its main window.
+        - It destroys its main window straight away, and emits neither signal
+          until the panels and dialogs are already destroyed. The main window's
+          ``destroyed`` signal is emitted before its children are deleted, so
+          this is handled there.
+
+        All three signals are connected, and only the first one to be emitted
+        is handled.
 
         Each panel and dialog is closed so its app shuts down as if the user
         had closed it, then the threads they own get a short time to stop,
