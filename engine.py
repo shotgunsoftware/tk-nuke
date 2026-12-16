@@ -8,13 +8,20 @@
 # agreement to the Shotgun Pipeline Toolkit Source Code License. All rights
 # not expressly granted therein are reserved by Shotgun Software Inc.
 
-from __future__ import print_function
 import sgtk
 import nuke
 import sys
 import os
+import time
 import nukescripts
 import logging
+
+# Nuke versions compatibility constants
+VERSION_OLDEST_COMPATIBLE = (14, 0, 1)
+VERSION_OLDEST_SUPPORTED = (15, 0, 8)
+VERSION_NEWEST_SUPPORTED = (17, 0, 99)
+# Caution: make sure compatibility_dialog_min_version default value in info.yml
+# is equal to VERSION_NEWEST_SUPPORTED
 
 
 class NukeEngine(sgtk.platform.Engine):
@@ -61,7 +68,7 @@ class NukeEngine(sgtk.platform.Engine):
         module is loaded, which executes its own `bootstrap_sgtk()` function.
 
     Step 4:
-        The `bootstrap_sgtk()` function handles initializing SGTK and starting up
+        The `bootstrap_sgtk()` function handles initializing PTR and starting up
         the tk-nuke engine.
 
     .. NOTE:: There is also an addition made to the `NUKE_PATH` environment variable
@@ -82,7 +89,12 @@ class NukeEngine(sgtk.platform.Engine):
     """
 
     # Define the different areas where menu events can occur in Hiero.
-    (HIERO_BIN_AREA, HIERO_SPREADSHEET_AREA, HIERO_TIMELINE_AREA) = range(3)
+    HIERO_BIN_AREA, HIERO_SPREADSHEET_AREA, HIERO_TIMELINE_AREA = range(3)
+
+    # How long, in milliseconds, to wait between checks that panel threads have
+    # stopped when Nuke quits, and how long, in seconds, to wait for all of them.
+    _QUIT_THREAD_POLL_INTERVAL = 50
+    _QUIT_THREAD_TIMEOUT = 2.0
 
     def __init__(self, *args, **kwargs):
         # For the short term, we will treat Nuke Studio as if it
@@ -97,8 +109,11 @@ class NukeEngine(sgtk.platform.Engine):
         self._processed_paths = []
         self._processed_environments = []
         self._previous_generators = []
+        self._engine_destroyed = False
+        self._main_window = None
+        self._quit_handled = False
 
-        super(NukeEngine, self).__init__(*args, **kwargs)
+        super().__init__(*args, **kwargs)
 
     #####################################################################################
     # Properties
@@ -157,49 +172,174 @@ class NukeEngine(sgtk.platform.Engine):
 
         tk_nuke.tank_ensure_callbacks_registered(engine=self)
 
-        # We need to check to make sure that we are using one of the
-        # supported versions of Nuke. Right now that is anything between
-        # 6.3v5 and 9.0v*. For versions higher than what we know we
-        # support we'll simply warn and continue. For older versions
-        # we will have to bail out, as we know they won't work properly.
+        # We need to check to make sure that we are using one of the supported
+        # versions of Nuke.
+        # For versions higher than what we know we support we'll simply warn and
+        # continue.
+        # For older versions we will have to bail out, as we know they won't
+        # work properly.
         nuke_version = (
             nuke.env.get("NukeVersionMajor"),
             nuke.env.get("NukeVersionMinor"),
             nuke.env.get("NukeVersionRelease"),
         )
 
-        msg = "Nuke 7.0v10 is the minimum version supported!"
-        if nuke_version[0] < 7:
-            self.logger.error(msg)
-            return
-        elif nuke_version[0] == 7 and nuke_version[1] == 0 and nuke_version[2] < 10:
-            self.logger.error(msg)
-            return
+        url_doc_supported_versions = "https://help.autodesk.com/view/SGDEV/ENU/?guid=SGD_si_integrations_engine_supported_versions_html"
 
-        # Versions > 13.1 have not yet been tested so show a message to that effect.
-        if nuke_version[0] > 13 or (nuke_version[0] == 13 and nuke_version[1] > 1):
-            # This is an untested version of Nuke.
-            msg = (
-                "The SG Pipeline Toolkit has not yet been fully tested with Nuke %d.%dv%d. "
-                "You can continue to use the Toolkit but you may experience bugs or "
-                "instability.  Please report any issues to our support team via %s"
-                % (nuke_version[0], nuke_version[1], nuke_version[2], sgtk.support_url)
+        if nuke_version < VERSION_OLDEST_COMPATIBLE:
+            # Older than the oldest compatible version
+            message = """
+Flow Production Tracking is no longer compatible with {product} versions older
+than {version}.
+
+For information regarding support engine versions, please visit this page:
+{url_doc_supported_versions}
+            """.strip()
+
+            if self.has_ui:
+                try:
+                    sgtk.platform.qt.QtGui.QMessageBox.critical(
+                        # Use QMessageBox instead of nuke.message because:
+                        # - nuke.message is not available in Hiero
+                        # - nuke.message doesn't allow to set the title
+                        # Overall, this is a better user experience
+                        None,  # parent
+                        "Error - Flow Production Tracking Compatibility!".ljust(
+                            # Padding to try to prevent the dialog being insanely narrow
+                            70
+                        ),
+                        message.replace(
+                            # Presence of \n breaks the Rich Text Format
+                            "\n",
+                            "<br>",
+                        ).format(
+                            product="Nuke",
+                            url_doc_supported_versions='<a style="color: {color}" href="{u}">{u}</a>'.format(
+                                u=url_doc_supported_versions,
+                                color=sgtk.platform.constants.SG_STYLESHEET_CONSTANTS.get(
+                                    "SG_HIGHLIGHT_COLOR",
+                                    "#18A7E3",
+                                ),
+                            ),
+                            version=self.version_str(VERSION_OLDEST_COMPATIBLE),
+                        ),
+                    )
+                except:  # nosec B110
+                    # It is unlikely that the above message will go through
+                    # on old versions of Nuke (Python2, Qt4, ...).
+                    # But there is nothing more we can do here.
+                    pass
+
+            raise sgtk.TankError(
+                message.format(
+                    product="Nuke",
+                    url_doc_supported_versions=url_doc_supported_versions,
+                    version=self.version_str(VERSION_OLDEST_COMPATIBLE),
+                )
             )
 
-            # Show nuke message if in UI mode, this is the first time the engine has been started
-            # and the warning dialog isn't overridden by the config. Note that nuke.message isn't
-            # available in Hiero, so we have to skip this there.
+        elif nuke_version < VERSION_OLDEST_SUPPORTED:
+            # Older than the oldest supported version
+            self.logger.warning(
+                "Flow Production Tracking no longer supports {product} "
+                "versions older than {version}".format(
+                    product="Nuke",
+                    version=self.version_str(VERSION_OLDEST_SUPPORTED),
+                )
+            )
+
+            if self.has_ui:
+                if self.get_setting("display_min_supported_version_warning_dialog"):
+                    sgtk.platform.qt.QtGui.QMessageBox.warning(
+                        # Use QMessageBox instead of nuke.message because:
+                        # - nuke.message is not available in Hiero
+                        # - nuke.message doesn't allow to set the title
+                        # Overall, this is a better user experience
+                        None,  # parent
+                        "Warning - Flow Production Tracking Compatibility!".ljust(
+                            # Padding to try to prevent the dialog being insanely narrow
+                            70
+                        ),
+                        """
+    Flow Production Tracking no longer supports {product} versions older than
+    {version}.
+    You can continue to use Toolkit but you may experience bugs or instabilities.
+
+    For information regarding support engine versions, please visit this page:
+    {url_doc_supported_versions}
+                        """.strip()
+                        .replace(
+                            # Presence of \n breaks the Rich Text Format
+                            "\n",
+                            "<br>",
+                        )
+                        .format(
+                            product="Nuke",
+                            url_doc_supported_versions='<a style="color: {color}" href="{u}">{u}</a>'.format(
+                                u=url_doc_supported_versions,
+                                color=sgtk.platform.constants.SG_STYLESHEET_CONSTANTS.get(
+                                    "SG_HIGHLIGHT_COLOR",
+                                    "#18A7E3",
+                                ),
+                            ),
+                            version=self.version_str(VERSION_OLDEST_SUPPORTED),
+                        ),
+                    )
+
+        elif nuke_version <= VERSION_NEWEST_SUPPORTED:
+            # Within the range of supported versions
+            self.logger.debug(f"Running Nuke version {self.version_str(nuke_version)}")
+
+        else:  # Newer than the newest supported version (untested)
+            self.logger.warning(
+                "Flow Production Tracking has not yet been fully tested with "
+                "{product} version {version}.".format(
+                    product="Nuke",
+                    version=self.version_str(nuke_version),
+                )
+            )
+
             if (
                 self.has_ui
                 and "TANK_NUKE_ENGINE_INIT_NAME" not in os.environ
                 and nuke_version[0]
-                >= self.get_setting("compatibility_dialog_min_version", 11)
-                and not self.hiero_enabled
+                >= self.get_setting("compatibility_dialog_min_version")
             ):
-                nuke.message("Warning - SG Pipeline Toolkit!\n\n%s" % msg)
+                sgtk.platform.qt.QtGui.QMessageBox.warning(
+                    # Use QMessageBox instead of nuke.message because:
+                    # - nuke.message is not available in Hiero
+                    # - nuke.message doesn't allow to set the title
+                    # Overall, this is a better user experience
+                    None,  # parent
+                    "Warning - Flow Production Tracking Compatibility!".ljust(
+                        # Padding to try to prevent the dialog being insanely narrow
+                        70
+                    ),
+                    """
+Flow Production Tracking has not yet been fully tested with {product} version
+{version}.
+You can continue to use Toolkit but you may experience bugs or instabilities.
 
-            # Log the warning.
-            self.logger.warning(msg)
+Please report any issues to:
+{support_url}
+                    """.strip()
+                    .replace(
+                        # Presence of \n breaks the Rich Text Format
+                        "\n",
+                        "<br>",
+                    )
+                    .format(
+                        product="Nuke",
+                        support_url='<a style="color: {color}" href="{u}">{u}</a>'.format(
+                            u=sgtk.support_url,
+                            color=sgtk.platform.constants.SG_STYLESHEET_CONSTANTS.get(
+                                "SG_HIGHLIGHT_COLOR",
+                                "#18A7E3",
+                            ),
+                        ),
+                        version=self.version_str(nuke_version),
+                    ),
+                )
 
         # Make sure we are not running Nuke PLE or Non-Commercial!
         if nuke.env.get("ple"):
@@ -218,6 +358,11 @@ class NukeEngine(sgtk.platform.Engine):
                 "in the context in order to start! Your "
                 "context: %s" % self.context
             )
+
+        # Figure out what our menu will be named.
+        self._menu_name = "Flow Production Tracking"
+        if self.get_setting("use_short_menu_name", False):
+            self._menu_name = "FPTR"
 
         # Do our mode-specific initializations.
         if self.hiero_enabled:
@@ -255,31 +400,45 @@ class NukeEngine(sgtk.platform.Engine):
         """
         Called when all apps have initialized.
         """
-        # Figure out what our menu will be named.
-        menu_name = "ShotGrid"
-        if self.get_setting("use_sgtk_as_menu_name", False):
-            menu_name = "Sgtk"
 
         # We have some mode-specific initialization to do.
         if self.hiero_enabled:
-            self.post_app_init_hiero(menu_name)
+            self.post_app_init_hiero()
         elif self.studio_enabled:
-            self.post_app_init_studio(menu_name)
+            self.post_app_init_studio()
 
             # We want to run the Nuke init, as well, to load up
             # any gizmos, but we don't want it to be part of the
             # post_app_init_studio method, since we'll also need
             # to call just the gizmo stuff on context changes and
             # not the other Nuke Studio-related init stuff.
-            self.post_app_init_nuke(menu_name)
+            self.post_app_init_nuke()
         else:
-            self.post_app_init_nuke(menu_name)
+            self.post_app_init_nuke()
 
-    def post_app_init_studio(self, menu_name="ShotGrid"):
+        # Instantiate FlowHost if current context is configured with Flow
+        if hasattr(self.context, "flow_project_id") and self.context.flow_project_id:
+            # NOTE: placing this import at the top of the module causes errors
+            #       so it must be localized
+            from flowam.host import NukeHost
+
+            self.logger.info("Instantiating Flow host as NukeHost...")
+            self._flow_host = NukeHost()
+
+        if self.has_ui:
+            # Shut down Toolkit panels and dialogs when Nuke quits, see _on_quit.
+            app = sgtk.platform.qt.QtGui.QApplication.instance()
+            app.aboutToQuit.connect(self._on_quit)
+            app.lastWindowClosed.connect(self._on_quit)
+            if not self._connect_main_window_destroyed():
+                # Nuke can create its main window after the engine has started.
+                sgtk.platform.qt.QtCore.QTimer.singleShot(
+                    0, self._connect_main_window_destroyed
+                )
+
+    def post_app_init_studio(self):
         """
         The Nuke Studio specific portion of the engine's post-init process.
-
-        :param menu_name:   The label/name of the menu to be created.
         """
         if self.has_ui:
             # Note! not using the import as this confuses Nuke's callback system
@@ -289,7 +448,9 @@ class NukeEngine(sgtk.platform.Engine):
             from hiero.core import env as hiero_env
 
             # Create the menu!
-            self._menu_generator = tk_nuke.NukeStudioMenuGenerator(self, menu_name)
+            self._menu_generator = tk_nuke.NukeStudioMenuGenerator(
+                self, self._menu_name
+            )
             self._menu_generator.create_menu()
 
             # No context switching in plugin mode.
@@ -322,11 +483,9 @@ class NukeEngine(sgtk.platform.Engine):
         """
         pass
 
-    def post_app_init_hiero(self, menu_name="ShotGrid"):
+    def post_app_init_hiero(self):
         """
         The Hiero-specific portion of the engine's post-init process.
-
-        :param menu_name:   The label/name of the menu to be created.
         """
         if self.has_ui:
             # Note! not using the import as this confuses Nuke's callback system
@@ -336,7 +495,7 @@ class NukeEngine(sgtk.platform.Engine):
             from hiero.core import env as hiero_env
 
             # Create the menu!
-            self._menu_generator = tk_nuke.HieroMenuGenerator(self, menu_name)
+            self._menu_generator = tk_nuke.HieroMenuGenerator(self, self._menu_name)
             self._menu_generator.create_menu()
 
             hiero.core.events.registerInterest(
@@ -349,11 +508,9 @@ class NukeEngine(sgtk.platform.Engine):
                 self._on_project_load_callback,
             )
 
-    def post_app_init_nuke(self, menu_name="ShotGrid"):
+    def post_app_init_nuke(self):
         """
         The Nuke-specific portion of the engine's post-init process.
-
-        :param menu_name:   The label/name of the menu to be created.
         """
 
         if self.has_ui and not self.studio_enabled:
@@ -367,7 +524,7 @@ class NukeEngine(sgtk.platform.Engine):
             # existed. This is to prevent a crash on close in Nuke 11 that occurs
             # after a context change is triggered.
             self._previous_generators.append(self._menu_generator)
-            self._menu_generator = tk_nuke.NukeMenuGenerator(self, menu_name)
+            self._menu_generator = tk_nuke.NukeMenuGenerator(self, self._menu_name)
             self._menu_generator.create_menu()
 
             # Initialize favourite dirs in the file open/file save dialogs
@@ -380,7 +537,7 @@ class NukeEngine(sgtk.platform.Engine):
             # part of saved layouts, nuke will look through
             # a global list of registered panels, try to locate
             # the one it needs and then run the callback.
-            for (panel_id, panel_dict) in self.panels.items():
+            for panel_id, panel_dict in self.panels.items():
                 nukescripts.panels.registerPanel(
                     panel_id,
                     panel_dict["callback"],
@@ -461,7 +618,7 @@ class NukeEngine(sgtk.platform.Engine):
     def _run_commands_at_startup(self):
         # Build a dictionary mapping app instance names to dictionaries of commands they registered with the engine.
         app_instance_commands = {}
-        for (command_name, value) in self.commands.items():
+        for command_name, value in self.commands.items():
             app_instance = value["properties"].get("app")
             if app_instance:
                 # Add entry 'command name: command function' to the command dictionary of this app instance.
@@ -473,7 +630,6 @@ class NukeEngine(sgtk.platform.Engine):
         commands_to_run = []
         # Run the series of app instance commands listed in the 'run_at_startup' setting.
         for app_setting_dict in self.get_setting("run_at_startup", []):
-
             app_instance_name = app_setting_dict["app_instance"]
             # Menu name of the command to run or '' to run all commands of the given app instance.
             setting_command_name = app_setting_dict["name"]
@@ -490,7 +646,7 @@ class NukeEngine(sgtk.platform.Engine):
             else:
                 if not setting_command_name:
                     # Run all commands of the given app instance.
-                    for (command_name, command_function) in command_dict.items():
+                    for command_name, command_function in command_dict.items():
                         self.logger.debug(
                             "%s startup running app '%s' command '%s'.",
                             self.name,
@@ -557,6 +713,22 @@ class NukeEngine(sgtk.platform.Engine):
         if self.has_ui:
             self._menu_generator.destroy_menu()
 
+            # A context switch creates a new engine, which connects its own handlers.
+            app = sgtk.platform.qt.QtGui.QApplication.instance()
+            for signal in (app.aboutToQuit, app.lastWindowClosed):
+                try:
+                    signal.disconnect(self._on_quit)
+                except (RuntimeError, TypeError):
+                    pass
+            if self._main_window is not None:
+                try:
+                    self._main_window.destroyed.disconnect(self._on_quit)
+                except (RuntimeError, TypeError):
+                    pass
+                self._main_window = None
+
+        self._engine_destroyed = True
+
         if self.hiero_enabled or self.studio_enabled:
             import hiero.core
 
@@ -574,6 +746,132 @@ class NukeEngine(sgtk.platform.Engine):
                     "kSelectionChanged",
                     self._handle_studio_selection_change,
                 )
+
+    def _connect_main_window_destroyed(self):
+        """
+        Connect the ``destroyed`` signal of Nuke's main window to ``_on_quit``.
+
+        :returns: ``True`` if this doesn't need to be tried again, ``False`` if
+            Nuke's main window doesn't exist yet.
+        """
+        if self._engine_destroyed or self._main_window is not None:
+            return True
+
+        QtGui = sgtk.platform.qt.QtGui
+        for widget in QtGui.QApplication.topLevelWidgets():
+            if isinstance(widget, QtGui.QMainWindow):
+                self._main_window = widget
+                widget.destroyed.connect(self._on_quit)
+                self.logger.debug("Shutting down Toolkit when %s is destroyed.", widget)
+                return True
+
+        self.logger.debug("Nuke's main window doesn't exist yet.")
+        return False
+
+    def _on_quit(self):
+        """
+        Close the Toolkit panels and dialogs open in Nuke when Nuke quits.
+
+        Panel apps, like the Flow Production Tracking panel, and dialog apps,
+        like the Loader and Publish, run background ``QThread`` objects that
+        they only stop when their panel or dialog is closed. When Nuke 16 quits,
+        it destroys its main window, with the panels docked in it and the
+        dialogs parented to it, without closing them. Qt 6 aborts when it
+        destroys a ``QThread`` that is still running, and Nuke shows its crash
+        report after quitting.
+
+        Once the user has confirmed quitting, Nuke takes one of several paths,
+        even for the same choice at the save prompt:
+
+        - It hides its main window, so ``QApplication.lastWindowClosed`` is
+          emitted.
+        - It emits ``QApplication.aboutToQuit``, then destroys its main window.
+        - It destroys its main window straight away, and emits neither signal
+          until the panels and dialogs are already destroyed. The main window's
+          ``destroyed`` signal is emitted before its children are deleted, so
+          this is handled there.
+
+        All three signals are connected, and only the first one to be emitted
+        is handled.
+
+        Each panel and dialog is closed so its app shuts down as if the user
+        had closed it, then the threads they own get a short time to stop,
+        while the Qt event loop is still processed.
+        """
+        if self._quit_handled:
+            return
+        self._quit_handled = True
+
+        import tk_nuke_qt
+
+        QtCore = sgtk.platform.qt.QtCore
+        QtGui = sgtk.platform.qt.QtGui
+
+        # Nuke keeps closed panels around, and when a panel is shown again its
+        # app widget can move to a new panel, so several panels can share one
+        # app widget. Close each app widget once, unless it was already closed.
+        wrappers = [
+            widget
+            for widget in QtGui.QApplication.allWidgets()
+            if isinstance(widget, tk_nuke_qt.ToolkitWidgetWrapper)
+        ]
+        handled = [wrapper.toolkit_widget for wrapper in wrappers if wrapper.closed]
+        panels = []
+        for wrapper in wrappers:
+            if any(wrapper.toolkit_widget is widget for widget in handled):
+                continue
+            panels.append(wrapper)
+            handled.append(wrapper.toolkit_widget)
+        self.logger.debug("Nuke is quitting: closing %d Toolkit panels.", len(panels))
+
+        threads = []
+        for panel in panels:
+            try:
+                panel.close()
+                if panel.toolkit_widget is not None:
+                    threads.extend(panel.toolkit_widget.findChildren(QtCore.QThread))
+            except Exception:
+                self.logger.exception("Could not close panel %s.", panel)
+
+        # Dialogs created with show_dialog, like the Loader and Publish. Closing
+        # a dialog detaches its app widget, so find the threads beforehand.
+        dialogs = list(self.created_qt_dialogs)
+        self.logger.debug("Nuke is quitting: closing %d Toolkit dialogs.", len(dialogs))
+        for dialog in dialogs:
+            try:
+                dialog_threads = dialog.findChildren(QtCore.QThread)
+            except RuntimeError:
+                # The dialog's C++ object was already deleted, so it's closed.
+                continue
+            try:
+                dialog.close()
+                threads.extend(dialog_threads)
+            except Exception:
+                self.logger.exception("Could not close dialog %s.", dialog)
+
+        # Some threads, like the shotgunutils results dispatcher, call into the
+        # main thread while they stop, so keep processing events while waiting.
+        deadline = time.monotonic() + self._QUIT_THREAD_TIMEOUT
+        running = []
+        for thread in threads:
+            try:
+                while thread.isRunning() and time.monotonic() < deadline:
+                    QtCore.QCoreApplication.processEvents()
+                    thread.wait(self._QUIT_THREAD_POLL_INTERVAL)
+                if thread.isRunning():
+                    running.append(thread)
+            except RuntimeError:
+                # The thread's C++ object was already deleted, so it stopped.
+                pass
+
+        if running:
+            self.logger.warning(
+                "%d Toolkit threads still running after %s seconds, Nuke might "
+                "crash on quit: %s",
+                len(running),
+                self._QUIT_THREAD_TIMEOUT,
+                running,
+            )
 
     def post_context_change(self, old_context, new_context):
         """
@@ -620,6 +918,8 @@ class NukeEngine(sgtk.platform.Engine):
         if self.hiero_enabled:
             import hiero
 
+            existing_log_level = hiero.core.log.logLevel()
+
             if record.levelno >= logging.ERROR:
                 hiero.core.log.error(msg)
             elif record.levelno >= logging.WARNING:
@@ -629,13 +929,14 @@ class NukeEngine(sgtk.platform.Engine):
             else:
                 hiero.core.log.setLogLevel(hiero.core.log.kDebug)
                 hiero.core.log.debug(msg)
+                hiero.core.log.setLogLevel(existing_log_level)
         else:
             if record.levelno >= logging.CRITICAL:
-                nuke.critical("SG Critical: %s" % msg)
+                nuke.critical("PTR Critical: %s" % msg)
             elif record.levelno >= logging.ERROR:
-                nuke.error("SG Error: %s" % msg)
+                nuke.error("PTR Error: %s" % msg)
             elif record.levelno >= logging.WARNING:
-                nuke.warning("SG Warning: %s" % msg)
+                nuke.warning("PTR Warning: %s" % msg)
 
         # Sends the message to the script editor.
         self.async_execute_in_main_thread(print, msg)
@@ -772,6 +1073,10 @@ class NukeEngine(sgtk.platform.Engine):
     #####################################################################################
     # General Utilities
 
+    @classmethod
+    def version_str(cls, version_tuple):
+        return "{}.{}v{}".format(*version_tuple)
+
     def set_project_root(self, event):
         """
         Ensure any new projects get the project root or default startup
@@ -783,8 +1088,12 @@ class NukeEngine(sgtk.platform.Engine):
         """
         import hiero
 
-        for p in hiero.core.projects():
+        # Hiero/Nuke re-evaluates stored knob and export-template strings through TCL,
+        # which strips single backslashes (e.g. "Q:\Project" -> "Q:Project"). Pass the
+        # path with forward slashes so it survives round-tripping on Windows.
+        project_path = self.sgtk.project_path.replace("\\", "/")
 
+        for p in hiero.core.projects():
             # In Nuke 11 and greater the Project.projectRoot and Project.setProjectRoot methods
             # have been deprecated in favour of Project.exportRootDirectory and
             # Project.setProjectDirectory.
@@ -792,14 +1101,14 @@ class NukeEngine(sgtk.platform.Engine):
                 self.logger.debug(
                     "Setting exportRootDirectory on %s to: %s",
                     p.name(),
-                    self.sgtk.project_path,
+                    project_path,
                 )
-                p.setProjectDirectory(self.sgtk.project_path)
+                p.setProjectDirectory(project_path)
             elif nuke.env.get("NukeVersionMajor") <= 10 and not p.projectRoot():
                 self.logger.debug(
-                    "Setting projectRoot on %s to: %s", p.name(), self.sgtk.project_path
+                    "Setting projectRoot on %s to: %s", p.name(), project_path
                 )
-                p.setProjectRoot(self.sgtk.project_path)
+                p.setProjectRoot(project_path)
 
     def _get_dialog_parent(self):
         """
@@ -812,7 +1121,7 @@ class NukeEngine(sgtk.platform.Engine):
         # currently disabled.
         if nuke.env.get("NukeVersionMajor") == 7:
             return None
-        return super(NukeEngine, self)._get_dialog_parent()
+        return super()._get_dialog_parent()
 
     def _handle_studio_selection_change(self, event):
         """
@@ -882,7 +1191,7 @@ class NukeEngine(sgtk.platform.Engine):
     def _on_project_load_callback(self, event):
         """
         Callback executed after project load in Hiero and Nuke Studio. This
-        triggers an attempt to change the SGTK context to that of the newly
+        triggers an attempt to change the PTR context to that of the newly
         opened project file.
 
         :param event:   The event object from Hiero/NS.
@@ -949,7 +1258,7 @@ class NukeEngine(sgtk.platform.Engine):
             )
             os.environ["SHOTGUN_SKIP_QTWEBENGINEWIDGETS_IMPORT"] = "1"
 
-        return super(NukeEngine, self)._define_qt_base()
+        return super()._define_qt_base()
 
     def __setup_favorite_dirs(self):
         """
@@ -970,8 +1279,8 @@ class NukeEngine(sgtk.platform.Engine):
         for x in supported_entity_types:
             nuke.removeFavoriteDir("Tank Current %s" % x)
         nuke.removeFavoriteDir("Tank Current Work")
-        nuke.removeFavoriteDir("SG Current Project")
-        nuke.removeFavoriteDir("SG Current Work")
+        nuke.removeFavoriteDir("PTR Current Project")
+        nuke.removeFavoriteDir("PTR Current Work")
 
         # Add favorties for current project root(s).
         proj = self.context.project
@@ -987,6 +1296,10 @@ class NukeEngine(sgtk.platform.Engine):
 
                 # Remove old directory
                 nuke.removeFavoriteDir(dir_name)
+
+                # Favorites persist to ~/.nuke/folders.nk as a TCL script, which strips
+                # single backslashes on re-evaluation. Use forward slashes on Windows.
+                root_path = root_path.replace("\\", "/")
 
                 # Add new path
                 nuke.addFavoriteDir(
@@ -1017,6 +1330,9 @@ class NukeEngine(sgtk.platform.Engine):
             icon_path = favorite.get("icon")
             if not os.path.isfile(icon_path) or not os.path.exists(icon_path):
                 icon_path = sg_logo
+
+            # See note above re: ~/.nuke/folders.nk TCL evaluation.
+            path = path.replace("\\", "/")
 
             nuke.addFavoriteDir(
                 favorite["display_name"],
