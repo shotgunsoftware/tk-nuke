@@ -295,6 +295,7 @@ class TestStartup(TankTestBase):
                 "NukeX 17.0v1",
                 "NukeStudio 17.0v1",
                 "NukeAssist 17.0v1",
+                "Hiero 17.0v1",
             ],
             "17.0v1",
         )
@@ -309,6 +310,7 @@ class TestStartup(TankTestBase):
                 "NukeX 16.0v1",
                 "NukeStudio 16.0v1",
                 "NukeAssist 16.0v1",
+                "Hiero 16.0v1",
             ],
             "16.0v1",
         )
@@ -323,6 +325,7 @@ class TestStartup(TankTestBase):
                 "NukeX 15.1v2",
                 "NukeStudio 15.1v2",
                 "NukeAssist 15.1v2",
+                "Hiero 15.1v2",
             ],
             "15.1v2",
         )
@@ -337,6 +340,7 @@ class TestStartup(TankTestBase):
                 "NukeX 14.0v8",
                 "NukeStudio 14.0v8",
                 "NukeAssist 14.0v8",
+                "Hiero 14.0v8",
             ],
             "14.0v8",
         )
