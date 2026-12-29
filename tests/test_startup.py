@@ -453,7 +453,7 @@ class TestStartup(TankTestBase):
         Returns the expected environment variables dictionary for a Toolkit classic launch.
         """
         expected = {
-            "TANK_CONTEXT": sgtk.context.create_empty(self.tk).serialize(),
+            "TANK_CONTEXT": sgtk.context.create_empty(self.tk).serialize(use_json=True),
             "TANK_ENGINE": "tk-nuke-classic",
             dcc_path: os.path.join(repo_root, "classic_startup"),
         }

@@ -394,7 +394,7 @@ Please report any issues to:
         # Store data needed for bootstrapping Sgtk in env vars.
         # Used in classic_startup/sgtk_startup.py, and plugins/basic/Python/tk_nuke_basic/plugin_bootstrap.py
         os.environ["TANK_ENGINE"] = self.instance_name
-        os.environ["TANK_CONTEXT"] = sgtk.context.serialize(self.context)
+        os.environ["TANK_CONTEXT"] = self.context.serialize(use_json=True)
 
     def post_app_init(self):
         """

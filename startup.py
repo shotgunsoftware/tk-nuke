@@ -268,7 +268,9 @@ class NukeLauncher(SoftwareLauncher):
                 self.disk_location, exec_path, args, file_to_open
             )
             # Add context information info to the env.
-            required_env["TANK_CONTEXT"] = sgtk.Context.serialize(self.context)
+            required_env["TANK_CONTEXT"] = sgtk.Context.serialize(
+                self.context, use_json=True
+            )
             required_env["TANK_ENGINE"] = self.engine_name
 
         self.logger.debug("Launch environment: %s", pprint.pformat(required_env))
